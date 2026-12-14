@@ -38,7 +38,7 @@ STOP = -0.05
 TRAIL_ON = 0.05
 TRAIL_GIVE = 0.03
 HOLD_MAX = 45
-REST = 120
+REST = 120  # batches before a sold mint may be re-entered
 
 history = {}
 marks = {}
