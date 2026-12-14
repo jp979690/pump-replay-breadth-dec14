@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Free paper replay bot: small tickets, tight stop, breadth first
+"""Free paper replay bot: small tickets, tight stop, breadth first.
+
+Revised exits: winners allowed to run slightly longer.
 
 Bonding-curve bursts overshoot then collapse, so this bot buys only
 after a coin has proven demand (a moderate rise over recent batches,
@@ -22,7 +24,7 @@ SOL = makefun_bot.LAMPORTS_PER_SOL
 
 TICKET = SOL // 14
 MIN_TICKET = 12_000_000
-MAX_HELD = 5
+MAX_HELD = 5  # breadth across mints, never one big bet
 RESERVE = SOL // 2
 QUOTE_MIN = 4 * SOL // 2
 QUOTE_MAX = 70 * SOL
