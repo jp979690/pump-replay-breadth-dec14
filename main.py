@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Free paper replay bot: small tickets, tight stop, breadth first.
+"""Conservative bot for the free six-hour pump.fun paper replay.
 
-Revised exits: winners allowed to run slightly longer.
+The replay rewards not losing: most fresh coins fade, so this bot
+only joins a burst that has already proved itself, risks a small
+ticket each time, keeps half the stack in cash, and leaves early
+whether the trade worked or not. Five small positions across many
+different mints, rotated quickly, beat one heroic hold.
 
-Bonding-curve bursts overshoot then collapse, so this bot buys only
-after a coin has proven demand (a moderate rise over recent batches,
-still climbing, real SOL in the curve), keeps tickets small so no
-single rug matters, and exits on take-profit, a tight stop, a
-trailing give-back, or a hard time stop, whichever fires first.
-Breadth across many distinct mints beats conviction in one.
-
-Deterministic throughout: sorted scans, no clock, no randomness.
+No randomness and no clock: sorted scans make every run identical
+on identical input, which is what a replay ranking deserves.
 """
 
 import os
@@ -20,144 +18,192 @@ from collections import deque
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot  # noqa: E402
 
-SOL = makefun_bot.LAMPORTS_PER_SOL
+LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
 
-TICKET = SOL // 14
-MIN_TICKET = 12_000_000
-MAX_HELD = 5  # breadth across mints, never one big bet
-RESERVE = SOL // 2
-QUOTE_MIN = 4 * SOL // 2
-QUOTE_MAX = 70 * SOL
-TRADES_MIN = 5
-WINDOW = 20
-RISE_LO = 0.03
-RISE_HI = 0.28
-RECENT_LO = 0.004
-TAKE = 0.11  # revised: let winners run slightly longer
-STOP = -0.05
-TRAIL_ON = 0.05
-TRAIL_GIVE = 0.03
-HOLD_MAX = 45
-REST = 120  # batches before a sold mint may be re-entered
+# Smaller tickets and a tighter leash than a sprint bot would use.
+TICKET_LAMPORTS = LAMPORTS // 14
+SMALLEST_TICKET = 12_000_000
+CASH_FLOOR = LAMPORTS // 2
+MAX_POSITIONS = 5
 
-history = {}
-marks = {}
-seen_mints = set()
-rest_until = {}
-batch_no = 0
+# Entry gate: real SOL in the curve, a proven but not vertical rise.
+MIN_CURVE_SOL = 2.0
+MAX_CURVE_SOL = 70
+MIN_TRADES_SEEN = 5
+MEMORY_BATCHES = 20
+RISE_FLOOR = 0.03
+RISE_CEILING = 0.28
+STILL_CLIMBING = 0.004
+
+# Exits, as fractions of entry cost: bank sooner, cut sooner.
+BANK_AT = 0.11
+CUT_AT = -0.05
+TRAIL_ARMS_AT = 0.05
+TRAIL_GIVES_BACK = 0.03
+MAX_HOLD_BATCHES = 45
+COOLDOWN_BATCHES = 120  # a sold mint rests before any re-entry
 
 
-def spot(curve):
-    if curve.virtual_token_reserves <= 0 or curve.virtual_quote_reserves <= 0:
+class Ledger:
+    """The bot's memory: prices, entries, peaks and cooldowns."""
+
+    def __init__(self):
+        self.batch = 0
+        self.prices = {}
+        self.entry_batch = {}
+        self.peak_gain = {}
+        self.ever_bought = set()
+        self.cooldown_until = {}
+
+
+ledger = Ledger()
+
+
+def curve_price(curve):
+    """Spot price in lamports per token, or None for a dead curve."""
+    if curve.virtual_token_reserves <= 0:
+        return None
+    if curve.virtual_quote_reserves <= 0:
         return None
     return curve.virtual_quote_reserves / curve.virtual_token_reserves
 
 
-def track(state):
+def remember_prices(state):
     for mint in sorted(state.curves):
         curve = state.curves[mint]
         if curve.complete:
             continue
-        price = spot(curve)
+        price = curve_price(curve)
         if price is None:
             continue
-        rows = history.setdefault(mint, deque(maxlen=WINDOW))
-        if not rows or rows[-1][0] != batch_no:
-            rows.append((batch_no, price))
+        trail = ledger.prices.setdefault(mint, deque(maxlen=MEMORY_BATCHES))
+        if trail and trail[-1][0] == ledger.batch:
+            continue
+        trail.append((ledger.batch, price))
 
 
-def moves(mint):
-    rows = history.get(mint)
-    if not rows or len(rows) < 5 or rows[0][1] <= 0 or rows[-4][1] <= 0:
+def momentum(mint):
+    """(rise over memory, rise over last few batches), or None."""
+    trail = ledger.prices.get(mint)
+    if not trail or len(trail) < 5:
         return None
-    return rows[-1][1] / rows[0][1] - 1.0, rows[-1][1] / rows[-4][1] - 1.0
+    oldest = trail[0][1]
+    recent = trail[-4][1]
+    latest = trail[-1][1]
+    if oldest <= 0 or recent <= 0:
+        return None
+    return latest / oldest - 1.0, latest / recent - 1.0
 
 
-def sells(state):
+def position_gain(state, mint):
+    held = state.positions[mint]
+    curve = state.curves.get(mint)
+    if held.token_amount <= 0 or held.cost_lamports <= 0 or curve is None:
+        return None
+    price = curve_price(curve)
+    if price is None:
+        return None
+    return held.token_amount * price / held.cost_lamports - 1.0
+
+
+def exit_orders(state):
     orders = []
     for mint in sorted(state.positions):
-        held = state.positions[mint]
-        curve = state.curves.get(mint)
-        if held.token_amount <= 0 or held.cost_lamports <= 0 or curve is None:
+        gain = position_gain(state, mint)
+        if gain is None:
             continue
-        price = spot(curve)
-        if price is None:
-            continue
-        gain = held.token_amount * price / held.cost_lamports - 1.0
-        mark = marks.setdefault(mint, {"batch": batch_no, "peak": gain})
-        mark["peak"] = max(mark["peak"], gain)
-        stale = batch_no - mark["batch"] >= HOLD_MAX
-        trailed = mark["peak"] >= TRAIL_ON and gain <= mark["peak"] - TRAIL_GIVE
-        if gain >= TAKE or gain <= STOP or trailed or stale:
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": held.token_amount,
-                           "max_slippage_bps": 800})
-            rest_until[mint] = batch_no + REST
-            marks.pop(mint, None)
+        ledger.entry_batch.setdefault(mint, ledger.batch)
+        peak = max(ledger.peak_gain.get(mint, gain), gain)
+        ledger.peak_gain[mint] = peak
+        aged_out = ledger.batch - ledger.entry_batch[mint] >= MAX_HOLD_BATCHES
+        gave_back = peak >= TRAIL_ARMS_AT and gain <= peak - TRAIL_GIVES_BACK
+        if gain >= BANK_AT or gain <= CUT_AT or gave_back or aged_out:
+            orders.append({
+                "side": "sell",
+                "mint": mint,
+                "token_amount": state.positions[mint].token_amount,
+                "max_slippage_bps": 800,
+            })
+            ledger.cooldown_until[mint] = ledger.batch + COOLDOWN_BATCHES
+            ledger.entry_batch.pop(mint, None)
+            ledger.peak_gain.pop(mint, None)
     return orders
 
 
-def score(state, mint):
+def candidate_score(state, mint):
+    """Higher is better; None means do not touch this coin."""
     curve = state.curves[mint]
     if curve.complete or mint in state.positions:
         return None
-    if batch_no < rest_until.get(mint, 0):
+    if ledger.batch < ledger.cooldown_until.get(mint, 0):
         return None
-    if not QUOTE_MIN <= curve.real_quote_reserves <= QUOTE_MAX:
+    curve_sol = curve.real_quote_reserves / LAMPORTS
+    if curve_sol < MIN_CURVE_SOL or curve_sol > MAX_CURVE_SOL:
         return None
-    if curve.trades < TRADES_MIN:
+    if curve.trades < MIN_TRADES_SEEN:
         return None
-    got = moves(mint)
-    if got is None:
+    seen = momentum(mint)
+    if seen is None:
         return None
-    window_rise, recent_rise = got
-    if not RISE_LO <= window_rise <= RISE_HI or recent_rise < RECENT_LO:
+    rise, recent = seen
+    if rise < RISE_FLOOR or rise > RISE_CEILING:
         return None
-    if state.max_buy_lamports(mint) < MIN_TICKET:
+    if recent < STILL_CLIMBING:
         return None
-    fresh = 0.0 if mint in seen_mints else 10.0
-    shape = 1.0 - abs(window_rise - 0.12)
-    depth = min(curve.real_quote_reserves / (30 * SOL), 1.0)
-    return fresh + shape + depth * 0.25 + recent_rise
+    if state.max_buy_lamports(mint) < SMALLEST_TICKET:
+        return None
+    novelty = 0.0 if mint in ledger.ever_bought else 10.0
+    sweet_spot = 1.0 - abs(rise - 0.10)
+    depth = min(curve_sol / 30.0, 1.0)
+    return novelty + sweet_spot + depth * 0.25 + recent
 
 
-def buys(state, slots):
-    if slots <= 0:
+def entry_orders(state, free_slots):
+    if free_slots <= 0:
         return []
-    ranked = []
+    scored = []
     for mint in sorted(state.curves):
-        value = score(state, mint)
+        value = candidate_score(state, mint)
         if value is not None:
-            ranked.append((value, mint))
-    ranked.sort(key=lambda pair: (-pair[0], pair[1]))
+            scored.append((value, mint))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]))
     orders = []
-    budget = state.free_cash_lamports() - RESERVE
-    for _value, mint in ranked:
-        if len(orders) >= slots or budget < MIN_TICKET:
+    spendable = state.free_cash_lamports() - CASH_FLOOR
+    for _value, mint in scored:
+        if len(orders) >= free_slots or spendable < SMALLEST_TICKET:
             break
-        if mint in seen_mints and len(seen_mints) < 24:
+        # Breadth first: cover many mints before revisiting any.
+        if mint in ledger.ever_bought and len(ledger.ever_bought) < 24:
             continue
-        size = min(TICKET, state.max_buy_lamports(mint) * 95 // 100, budget)
-        if size < MIN_TICKET:
+        cap = state.max_buy_lamports(mint) * 95 // 100
+        size = min(TICKET_LAMPORTS, cap, spendable)
+        if size < SMALLEST_TICKET:
             continue
-        orders.append({"side": "buy", "mint": mint,
-                       "quote_lamports": size, "max_slippage_bps": 600})
-        seen_mints.add(mint)
-        marks[mint] = {"batch": batch_no, "peak": 0.0}
-        budget -= size + state.tx_fee_lamports()
+        orders.append({
+            "side": "buy",
+            "mint": mint,
+            "quote_lamports": size,
+            "max_slippage_bps": 600,
+        })
+        ledger.ever_bought.add(mint)
+        ledger.entry_batch[mint] = ledger.batch
+        ledger.peak_gain[mint] = 0.0
+        spendable -= size + state.tx_fee_lamports()
     return orders
 
 
 def on_batch(state, batch):
-    global batch_no
-    batch_no += 1
-    track(state)
-    out = sells(state)
-    leaving = {order["mint"] for order in out}
-    held_after = len([m for m in state.positions if m not in leaving])
-    pending = sum(1 for p in state.pending.values() if p.order["side"] == "buy")
-    out.extend(buys(state, MAX_HELD - held_after - pending))
-    return out[:state.hello["caps"]["max_orders_per_batch"]]
+    ledger.batch += 1
+    remember_prices(state)
+    orders = exit_orders(state)
+    leaving = {order["mint"] for order in orders}
+    still_held = sum(1 for m in state.positions if m not in leaving)
+    in_flight = sum(
+        1 for pending in state.pending.values()
+        if pending.order["side"] == "buy"
+    )
+    orders.extend(entry_orders(state, MAX_POSITIONS - still_held - in_flight))
+    return orders[:state.hello["caps"]["max_orders_per_batch"]]
 
 
 if __name__ == "__main__":
